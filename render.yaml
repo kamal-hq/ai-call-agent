@@ -1,0 +1,30 @@
+# Render Blueprint for full-stack VoxDesk (FastAPI + WebSockets + Neural edge-tts + React Console)
+services:
+  - type: web
+    name: ai-call-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PORT
+        value: "5000"
+      - key: APP_ENV
+        value: development
+      - key: LLM_PROVIDER
+        value: rule
+      - key: DATABASE_PATH
+        value: /tmp/call_agent.db
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      # When connecting a live Twilio phone number over HTTPS, switch APP_ENV=production
+      # and also configure these required production variables in Render Dashboard:
+      #   ADMIN_API_KEY             (32+ byte random secret)
+      #   PUBLIC_BASE_URL           (https://<your-service>.onrender.com)
+      #   VALIDATE_TWILIO_SIGNATURE (true)
+      #   REQUIRE_HTTPS_WEBHOOKS    (true)
+      #   TWILIO_ACCOUNT_SID
+      #   TWILIO_AUTH_TOKEN
+      #   TWILIO_PHONE_NUMBER
+      #   OUTBOUND_ALLOWLIST        (comma-separated E.164 numbers you own/consent)
