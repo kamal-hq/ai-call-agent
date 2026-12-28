@@ -190,13 +190,16 @@ class BookingAdapter:
                 member_id = str(mem_resp.json()["id"])
 
             # 2. Match target open session
+            offerings_list = state.get("config", {}).get("offerings", [])
             offerings = {
                 str(o.get("code", "")).upper(): (o.get("name") or o.get("displayName") or o.get("code"))
-                for o in state.get("config", {}).get("offerings", [])
+                for o in offerings_list
             }
             q_svc = service.strip().lower()
             q_day = day.strip().lower()
             q_slot = slot.strip()
+            generic_svc = not q_svc or q_svc in {"meeting", "appointment", "slot", "visit", "consultation", "call", "booking"}
+            default_code = str(offerings_list[0].get("code", "")).upper() if offerings_list else ""
 
             target_session = None
             for s in state.get("sessions", []):
@@ -205,6 +208,8 @@ class BookingAdapter:
                 code = str(s.get("offeringCode", "")).upper()
                 off_name = str(offerings.get(code, code))
                 svc_match = _service_matches(code, off_name, q_svc)
+                if not svc_match and generic_svc and code == default_code:
+                    svc_match = True
                 day_match = str(s.get("day", "")).lower().startswith(q_day[:3]) if q_day else True
                 slot_match = _slot_matches(str(s.get("slot", "")), q_slot)
                 if svc_match and day_match and slot_match:

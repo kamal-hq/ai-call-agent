@@ -687,8 +687,10 @@ class AgentDatabase:
 
     def _resolve_service(self, conn: sqlite3.Connection, service_query: str) -> dict[str, Any] | None:
         services = [dict(r) for r in conn.execute("SELECT * FROM local_services").fetchall()]
+        if not services:
+            return None
         if not service_query.strip():
-            return services[0] if services else None
+            return services[0]
         q = service_query.strip().lower()
         for svc in services:
             if q == svc["code"].lower() or q == svc["name"].lower():
@@ -696,15 +698,98 @@ class AgentDatabase:
         for svc in services:
             if q in svc["code"].lower() or q in svc["name"].lower() or svc["code"].lower() in q:
                 return svc
+
+        stop_words = {"the", "and", "for", "with"}
+        q_tokens = [tok for tok in re.findall(r"[a-z0-9]+", q) if len(tok) >= 3 and tok not in stop_words]
+        if q_tokens:
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for svc in services:
+                hay = f"{svc['code']} {svc['name']}".lower()
+                score = sum(1 for tok in q_tokens if tok in hay)
+                if score > 0:
+                    scored.append((score, svc))
+            if scored:
+                scored.sort(key=lambda pair: -pair[0])
+                return scored[0][1]
+
+        generic_nouns = {
+            "meeting", "appointment", "appointments", "slot", "slots", "session",
+            "visit", "call", "booking", "book", "general", "consultation",
+            "consult", "checkup", "service",
+        }
+        alpha_tokens = [tok for tok in re.findall(r"[a-z]+", q) if tok not in stop_words]
+        if alpha_tokens and all(tok in generic_nouns for tok in alpha_tokens):
+            for svc in services:
+                name_low = svc["name"].lower()
+                if any(k in name_low for k in ("consult", "checkup", "discovery", "exam")):
+                    return svc
+            return services[0]
         return None
 
     def _normalize_day(self, day_query: str) -> str | None:
         if not day_query.strip():
             return None
         q = day_query.strip().lower()
+        if "today" in q:
+            today_name = datetime.now().strftime("%A")
+            return today_name if today_name in DEFAULT_DAYS else None
+        if "tomorrow" in q:
+            from datetime import timedelta
+
+            tmr_name = (datetime.now() + timedelta(days=1)).strftime("%A")
+            return tmr_name if tmr_name in DEFAULT_DAYS else None
+        iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", q)
+        if iso_match:
+            try:
+                dt = datetime.strptime(iso_match.group(1), "%Y-%m-%d")
+                dt_name = dt.strftime("%A")
+                return dt_name if dt_name in DEFAULT_DAYS else None
+            except ValueError:
+                pass
         for d in DEFAULT_DAYS:
-            if d.lower().startswith(q[:3]):
+            if re.search(rf"\b{d[:3].lower()}[a-z]*\b", q):
                 return d
+        return None
+
+    def _normalize_slot(self, slot_query: str, active_slots: list[str]) -> str | None:
+        clean = slot_query.strip()
+        if not clean:
+            return None
+        if clean in active_slots:
+            return clean
+        low = clean.lower()
+        tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", low)
+        if tm:
+            hr = int(tm.group(1))
+            mins = tm.group(2) or "00"
+            mer = tm.group(3)
+            if mer == "pm" and hr < 12:
+                hr += 12
+            elif mer == "am" and hr == 12:
+                hr = 0
+            elif not mer and 1 <= hr <= 6:
+                pm_prefix = f"{hr + 12:02d}:"
+                if any(s.startswith(pm_prefix) for s in active_slots):
+                    hr += 12
+            cand = f"{hr:02d}:{mins}"
+            if cand in active_slots:
+                return cand
+            hr_prefix = f"{hr:02d}:"
+            for candidate in active_slots:
+                if candidate.startswith(hr_prefix):
+                    return candidate
+        if "morning" in low:
+            for candidate in active_slots:
+                if candidate < "12:00":
+                    return candidate
+        if "afternoon" in low or "midday" in low or "noon" in low:
+            for candidate in active_slots:
+                if "12:00" <= candidate < "16:00":
+                    return candidate
+        if "evening" in low:
+            for candidate in active_slots:
+                if candidate >= "16:00":
+                    return candidate
         return None
 
     def check_local_availability(self, service: str = "", day: str = "") -> dict[str, Any]:
@@ -774,19 +859,12 @@ class AgentDatabase:
             return {"ok": False, "error": f"We are open Monday through Saturday. '{day}' is not an available day."}
 
         active_slots = self.get_schedule_slots()
-        clean_slot = slot.strip()
-        if clean_slot not in active_slots:
-            matched = None
-            for candidate in active_slots:
-                if candidate.startswith(clean_slot.zfill(2)):
-                    matched = candidate
-                    break
-            if matched is None:
-                return {
-                    "ok": False,
-                    "error": f"Slot '{slot}' is unavailable. Standard start times are {', '.join(active_slots)}.",
-                }
-            clean_slot = matched
+        clean_slot = self._normalize_slot(slot, active_slots)
+        if not clean_slot:
+            return {
+                "ok": False,
+                "error": f"Slot '{slot}' is unavailable. Standard start times are {', '.join(active_slots)}.",
+            }
 
         with self._lock:
             conn = self._connect()
@@ -862,14 +940,9 @@ class AgentDatabase:
             return {"ok": False, "error": f"'{new_day}' is not a valid business day (Monday to Saturday)."}
 
         active_slots = self.get_schedule_slots()
-        clean_slot = new_slot.strip()
-        if clean_slot not in active_slots:
-            for candidate in active_slots:
-                if candidate.startswith(clean_slot.zfill(2)):
-                    clean_slot = candidate
-                    break
-            if clean_slot not in active_slots:
-                return {"ok": False, "error": f"Invalid slot '{new_slot}'. Available times: {', '.join(active_slots)}."}
+        clean_slot = self._normalize_slot(new_slot, active_slots)
+        if not clean_slot:
+            return {"ok": False, "error": f"Invalid slot '{new_slot}'. Available times: {', '.join(active_slots)}."}
 
         with self._lock:
             conn = self._connect()

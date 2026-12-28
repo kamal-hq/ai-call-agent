@@ -10,3 +10,4 @@ __pycache__/
 /data/*.db-shm
 web/node_modules/
 web/dist/
+/project SS/

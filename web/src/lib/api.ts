@@ -429,12 +429,16 @@ async function detectBackend(): Promise<"live" | "local"> {
   if (backendMode !== "unknown") return backendMode;
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1500);
+    const timer = setTimeout(() => ctrl.abort(), RAW_BASE ? 12000 : 2000);
     const res = await fetch(`${API_BASE}/health`, { signal: ctrl.signal });
     clearTimeout(timer);
-    if (res.ok) {
-      backendMode = "live";
-      return "live";
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (res.ok && contentType.includes("application/json")) {
+      const data = await res.json();
+      if (data?.status === "ok") {
+        backendMode = "live";
+        return "live";
+      }
     }
   } catch {
     // fallback to local browser mode
@@ -520,7 +524,7 @@ export const api = {
       llm_providers: [
         { id: "rule", tier: "free_offline", name: "Built-in Receptionist Brain", model: "rule-slot-filler-v1", configured: true, description: "Zero-cost offline intent & slot-filling receptionist." },
         { id: "ollama", tier: "free_local", name: "Ollama Local", model: "llama3.2", configured: true, description: "Run local Llama & Qwen models for $0." },
-        { id: "groq", tier: "free_cloud", name: "Groq LPU Cloud", model: "llama-3.3-70b-versatile", configured: false, description: "Free-tier ultra-fast (~250ms) cloud tool calling." },
+        { id: "groq", tier: "free_cloud", name: "Groq LPU Cloud", model: "openai/gpt-oss-120b", configured: false, description: "Free-tier ultra-fast (~250ms) cloud tool calling." },
         { id: "gemini", tier: "free_cloud", name: "Google Gemini Flash", model: "gemini-2.5-flash", configured: false, description: "Free-tier Google AI Studio multimodal reasoning." },
         { id: "openai", tier: "paid_production", name: "OpenAI GPT-4o", model: "gpt-4o-mini", configured: false, description: "Industry-grade GPT voice tool workflows." },
       ],
@@ -987,6 +991,37 @@ export async function startBrowserVoiceSession(
   ];
   let callOutcome: CallOutcome = "Inquiry";
   let rawOutcome = "general_inquiry";
+  let pendingService = "";
+  let pendingDay = "";
+  let pendingSlot = "";
+  let offeredSlots = false;
+
+  const parseDemoDay = (low: string): string => {
+    if (low.includes("today")) {
+      return ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date().getDay()];
+    }
+    if (low.includes("tomorrow")) {
+      return ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][(new Date().getDay() + 1) % 7];
+    }
+    return ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].find((d) =>
+      low.includes(d.toLowerCase().slice(0, 3)),
+    ) || "";
+  };
+
+  const parseDemoSlot = (low: string, activeSlots: string[]): string => {
+    const tm = low.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/);
+    if (tm) {
+      let hr = Number(tm[1]);
+      const mins = tm[2] || "00";
+      const mer = tm[3];
+      if (mer === "pm" && hr < 12) hr += 12;
+      else if (mer === "am" && hr === 12) hr = 0;
+      else if (!mer && hr >= 1 && hr <= 6) hr += 12;
+      const cand = `${String(hr).padStart(2, "0")}:${mins}`;
+      return activeSlots.find((sl) => sl === cand || sl.startsWith(`${String(hr).padStart(2, "0")}:`)) || "";
+    }
+    return activeSlots.find((sl) => low.includes(sl)) || "";
+  };
 
   setTimeout(() => {
     callbacks.onStarted({
@@ -1001,17 +1036,36 @@ export async function startBrowserVoiceSession(
     sendSpeech(text: string) {
       const s = loadLocal();
       const low = text.toLowerCase();
+      const activeSlots = parseSlots(s.profile.schedule_slots);
       messages.push({ id: messages.length + 1, role: "caller", text, time: formatClock() });
 
       const toolEvents: ToolEventPayload[] = [];
       let reply = "";
       let shouldHangup = false;
 
+      const parsedDay = parseDemoDay(low);
+      const parsedSlot = parseDemoSlot(low, activeSlots);
+      const matchedSvc = s.services.find((sv) =>
+        sv.name.toLowerCase().split(/\s+/).some((w) => w.length >= 3 && low.includes(w)),
+      )?.name || "";
+      if (parsedDay) pendingDay = parsedDay;
+      if (parsedSlot) pendingSlot = parsedSlot;
+      if (matchedSvc) pendingService = matchedSvc;
+
+      const wantsBook =
+        low.includes("book") ||
+        low.includes("schedule") ||
+        low.includes("reserve") ||
+        low.includes("meeting") ||
+        low.includes("appointment") ||
+        low.includes("slot") ||
+        (offeredSlots && (["yes", "yeah", "sure", "ok", "please"].some((y) => low.includes(y)) || Boolean(parsedDay || parsedSlot)));
+
       if (["bye", "goodbye", "hang up"].some((p) => low.includes(p))) {
         reply = "Thanks for calling! Have a wonderful day. Goodbye!";
         shouldHangup = true;
       } else if (["hear me", "listen", "are you there", "mic check"].some((p) => low.includes(p))) {
-        reply = "Loud and clear! I can hear you just fine. Ask me about our classes, pricing, open times, or booking an appointment.";
+        reply = "Loud and clear! I can hear you just fine. Ask me about our services, pricing, open times, or booking an appointment.";
       } else if (["who are you", "what are you", "your name"].some((p) => low.includes(p))) {
         reply = `I'm ${s.profile.agent_name}, the virtual receptionist for ${s.profile.business_name}.`;
       } else if (low.includes("hour") || low.includes("price") || low.includes("cost") || low.includes("where") || low.includes("park")) {
@@ -1026,48 +1080,49 @@ export async function startBrowserVoiceSession(
         callOutcome = "FAQ Answered";
         rawOutcome = "faq_answered";
         reply = match.content;
-      } else if (low.includes("book") || low.includes("schedule")) {
-        const activeSlots = parseSlots(s.profile.schedule_slots);
-        const day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].find((d) =>
-          low.includes(d.toLowerCase().slice(0, 3)),
-        ) || "Thursday";
-        const matchedSlot = activeSlots.find((sl) => low.includes(sl) || low.includes(sl.replace(":00", "")));
-        const slot = matchedSlot || activeSlots[0] || "11:00";
-        const svc =
-          s.services.find((sv) =>
-            sv.name.toLowerCase().split(/\s+/).some((w) => w.length >= 3 && low.includes(w)),
-          )?.name ||
-          s.services[0]?.name ||
-          "Appointment";
-        const code = `APT-${1001 + s.appointments.length}`;
-        const apt: Appointment = {
-          code,
-          customer: "Browser Caller",
-          phone: callerNumber || "+15550100",
-          service: svc,
-          day,
-          slot,
-          time: `${day}, ${slot}`,
-          status: "BOOKED",
-        };
-        s.appointments.unshift(apt);
-        saveLocal(s);
-        toolEvents.push({
-          tool_name: "book_appointment",
-          arguments: { service: svc, day, slot, customer_phone: apt.phone },
-          result: { spoken_hint: `Booked ${code}` },
-        });
-        callOutcome = "Booked";
-        rawOutcome = "booked_appointment";
-        reply = `You're all set! I've booked ${svc} on ${day} at ${slot}. Your confirmation code is ${code}.`;
+      } else if (wantsBook && !low.includes("available") && !low.includes("open")) {
+        const svc = pendingService || s.services[0]?.name || "Appointment";
+        if (!pendingDay || !pendingSlot) {
+          offeredSlots = true;
+          reply = `I'd be happy to book ${svc}. Which day (${pendingDay || "Monday–Saturday"}) and time (${activeSlots.join(", ")}) works best for you?`;
+        } else {
+          const nameMatch = text.match(/(?:for|name is|i am|i'm)\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)/i);
+          const customer = nameMatch ? nameMatch[1].trim() : "Browser Caller";
+          const code = `APT-${1001 + s.appointments.length}`;
+          const apt: Appointment = {
+            code,
+            customer,
+            phone: callerNumber || "+15550100",
+            service: svc,
+            day: pendingDay,
+            slot: pendingSlot,
+            time: `${pendingDay}, ${pendingSlot}`,
+            status: "BOOKED",
+          };
+          s.appointments.unshift(apt);
+          saveLocal(s);
+          toolEvents.push({
+            tool_name: "book_appointment",
+            arguments: { customer_name: customer, service: svc, day: pendingDay, slot: pendingSlot, customer_phone: apt.phone },
+            result: { spoken_hint: `Booked ${code}` },
+          });
+          callOutcome = "Booked";
+          rawOutcome = "booked_appointment";
+          reply = `You're all set, ${customer}! I've booked ${svc} on ${pendingDay} at ${pendingSlot}. Your confirmation code is ${code}.`;
+          pendingService = "";
+          pendingDay = "";
+          pendingSlot = "";
+          offeredSlots = false;
+        }
       } else if (low.includes("available") || low.includes("open")) {
-        const activeSlots = parseSlots(s.profile.schedule_slots);
+        const dayFilter = pendingDay || "Monday";
+        offeredSlots = true;
         toolEvents.push({
           tool_name: "check_availability",
-          arguments: { day: "Monday" },
-          result: { spoken_hint: `${activeSlots.join(", ")} open` },
+          arguments: { day: dayFilter },
+          result: { spoken_hint: `${activeSlots.join(", ")} open on ${dayFilter}` },
         });
-        reply = `We have openings at ${activeSlots.join(", ")} Monday through Saturday. Would you like me to book one?`;
+        reply = `We have openings on ${dayFilter} at ${activeSlots.join(", ")}. Which time would you like me to book?`;
       } else if (low.includes("callback") || low.includes("message")) {
         const cb: CallbackTicket = {
           id: Date.now(),

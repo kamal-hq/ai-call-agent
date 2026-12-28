@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 import logging
 import re
@@ -328,15 +329,31 @@ class RuleReceptionistLLM:
             return f"We have openings at {slot_summary} Monday through Saturday."
 
         # 9. Booking flow (single-turn or multi-turn slot filling)
-        explicit_book = any(k in lowered for k in ("book", "schedule", "reserve", "sign me up", "make an appointment"))
+        explicit_book = any(
+            k in lowered
+            for k in (
+                "book",
+                "schedule",
+                "reserve",
+                "sign me up",
+                "make an appointment",
+                "book a meeting",
+                "set up a meeting",
+                "need a meeting",
+                "want an appointment",
+                "want a slot",
+                "book a slot",
+            )
+        )
         continuing_book = (
             "which service would you like to book" in prev_assistant
             or "works best for you?" in prev_assistant
             or "may i have your name and callback phone number" in prev_assistant
+            or "may i have your name to lock that in" in prev_assistant
             or (
                 "would you like me to book" in prev_assistant
                 and (
-                    any(y in lowered for y in ("yes", "yeah", "sure", "please", "ok"))
+                    any(y in lowered for y in ("yes", "yeah", "sure", "please", "ok", "okay", "book it", "lock it"))
                     or bool(self._extract_service(last_user, services))
                     or bool(self._extract_day(last_user))
                     or bool(self._extract_slot(last_user, slots))
@@ -344,18 +361,40 @@ class RuleReceptionistLLM:
             )
         )
         if (explicit_book or continuing_book) and not any(k in lowered for k in ("no thanks", "not right now")):
-            recent = " | ".join(user_turns[-4:])
+            recent = " | ".join(user_turns[-5:])
             svc = self._extract_service(last_user, services) or self._extract_service(recent, services)
+            generic_booking = any(
+                g in lowered or g in recent.lower()
+                for g in ("meeting", "appointment", "slot", "visit", "consult", "checkup")
+            )
+            if not svc and generic_booking and services:
+                primary = next(
+                    (
+                        s["name"]
+                        for s in services
+                        if any(k in str(s["name"]).lower() for k in ("consult", "checkup", "discovery", "exam"))
+                    ),
+                    services[0]["name"],
+                )
+                svc = str(primary)
             day = self._extract_day(last_user) or self._extract_day(recent)
             slot = self._extract_slot(last_user, slots) or self._extract_slot(recent, slots)
             name = self._extract_name(last_user) or self._extract_name(recent)
-            phone = self._extract_phone(last_user) or self._extract_phone(recent)
+            phone = (
+                self._extract_phone(last_user)
+                or self._extract_phone(recent)
+                or (active_ctx.caller_number.strip() if active_ctx.caller_number else "")
+            )
 
             if not svc:
                 return f"Sure! Which service would you like to book: {service_summary}?"
             if not day or not slot:
                 return f"Great, {svc}. Which day Monday through Saturday and which time — {slot_summary} — works best for you?"
-            if not name or not phone:
+            if not name and not phone:
+                return f"I can book {svc} on {day} at {slot}. May I have your name and callback phone number?"
+            if not name:
+                return f"I can book {svc} on {day} at {slot}. May I have your name to lock that in?"
+            if not phone:
                 return f"I can book {svc} on {day} at {slot}. May I have your name and callback phone number?"
 
             if tool_executor:
@@ -430,6 +469,10 @@ class RuleReceptionistLLM:
     @staticmethod
     def _extract_day(text: str) -> str:
         low = text.lower()
+        if "today" in low:
+            return datetime.now().strftime("%A")
+        if "tomorrow" in low:
+            return (datetime.now() + timedelta(days=1)).strftime("%A")
         for d in _DAYS:
             if re.search(rf"\b{d[:3].lower()}[a-z]*\b", low):
                 return d
@@ -572,7 +615,8 @@ class OpenAICompatibleLLM:
         model: str,
         base_url: str | None = None,
         provider_label: str = "openai",
-        max_tokens_per_call: int = 4000,
+        max_tokens_per_call: int = 16000,
+        fallback_client: "OpenAICompatibleLLM | None" = None,
     ) -> None:
         kwargs: dict[str, Any] = {"api_key": api_key}
         if base_url:
@@ -581,30 +625,60 @@ class OpenAICompatibleLLM:
         self._model = model
         self._provider_label = provider_label
         self._max_tokens_per_call = max_tokens_per_call
+        self._fallback_client = fallback_client
 
     def reply(self, history: list[dict[str, str]]) -> str:
         return self.reply_with_tools(history, tool_executor=None, ctx=None)
+
+    def _serialize_assistant_tool_message(self, choice_msg: Any, tool_calls: list[Any]) -> dict[str, Any]:
+        if hasattr(choice_msg, "model_dump") and callable(choice_msg.model_dump):
+            dumped = choice_msg.model_dump(exclude_none=True)
+            if isinstance(dumped, dict) and dumped.get("tool_calls"):
+                return dumped
+        return {
+            "role": "assistant",
+            "content": choice_msg.content,
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                for tc in tool_calls
+            ],
+        }
 
     def reply_with_tools(
         self,
         history: list[dict[str, Any]],
         tool_executor: ToolExecutor | None = None,
         ctx: CallSessionContext | None = None,
+        _allow_fallback: bool = True,
     ) -> str:
         messages: list[dict[str, Any]] = [dict(m) for m in history]
         active_ctx = ctx or CallSessionContext(call_sid="local")
+        turn_tool_start = len(active_ctx.tool_events)
 
         try:
             for _ in range(4):
                 if active_ctx.llm_tokens_used >= self._max_tokens_per_call:
                     active_ctx.hangup_requested = True
+                    executed_this_turn = active_ctx.tool_events[turn_tool_start:]
+                    if executed_this_turn:
+                        latest_res = executed_this_turn[-1].get("result", {})
+                        hint = clean_spoken_text(str(latest_res.get("spoken_hint") or latest_res.get("error") or ""))
+                        if hint:
+                            return f"{hint} We've reached the session limit for this call, so have a great day!"
                     return "We've reached the session limit for this call. Please call back or let our team follow up."
 
                 req_kwargs: dict[str, Any] = {
                     "model": self._model,
                     "messages": messages,
-                    "max_tokens": 180,
-                    "temperature": 0.4,
+                    "max_tokens": 700,
+                    "temperature": 0.35,
                 }
                 if tool_executor is not None:
                     req_kwargs["tools"] = TOOL_SCHEMAS
@@ -621,23 +695,7 @@ class OpenAICompatibleLLM:
                 tool_calls = getattr(choice_msg, "tool_calls", None)
 
                 if tool_calls and tool_executor is not None:
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": choice_msg.content or "",
-                            "tool_calls": [
-                                {
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.function.name,
-                                        "arguments": tc.function.arguments,
-                                    },
-                                }
-                                for tc in tool_calls
-                            ],
-                        }
-                    )
+                    messages.append(self._serialize_assistant_tool_message(choice_msg, tool_calls))
                     for tc in tool_calls:
                         try:
                             parsed_args = json.loads(tc.function.arguments or "{}")
@@ -658,7 +716,43 @@ class OpenAICompatibleLLM:
 
             return "I've completed that action for you. How else can I help?"
         except Exception as exc:
-            logger.warning("%s chat completion failed (%s)", self._provider_label, type(exc).__name__)
+            logger.warning(
+                "%s chat completion failed (%s: %s)",
+                self._provider_label,
+                type(exc).__name__,
+                redact_text(str(exc)[:180]),
+            )
+            executed_this_turn = active_ctx.tool_events[turn_tool_start:]
+            if executed_this_turn:
+                if _allow_fallback and self._fallback_client is not None:
+                    fallback_hist = list(history) + [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Tools already completed for this caller turn with results: "
+                                + json.dumps([e.get("result", {}) for e in executed_this_turn])[:800]
+                                + ". Reply concisely in 1-2 spoken sentences without calling tools again."
+                            ),
+                        }
+                    ]
+                    return self._fallback_client.reply_with_tools(
+                        fallback_hist,
+                        tool_executor=None,
+                        ctx=active_ctx,
+                        _allow_fallback=False,
+                    )
+                latest_res = executed_this_turn[-1].get("result", {})
+                hint = clean_spoken_text(str(latest_res.get("spoken_hint") or latest_res.get("error") or ""))
+                if hint:
+                    return hint
+
+            if _allow_fallback and self._fallback_client is not None:
+                return self._fallback_client.reply_with_tools(
+                    history,
+                    tool_executor=tool_executor,
+                    ctx=active_ctx,
+                    _allow_fallback=False,
+                )
             return "Sorry, I'm having trouble connecting to the AI model right now. Please check your provider configuration."
 
 
@@ -675,9 +769,38 @@ class OpenAILLM(OpenAICompatibleLLM):
         )
 
 
+def _make_groq(settings: Settings) -> OpenAICompatibleLLM:
+    return OpenAICompatibleLLM(
+        api_key=settings.groq_api_key,
+        model=settings.groq_model,
+        base_url="https://api.groq.com/openai/v1",
+        provider_label="groq",
+        max_tokens_per_call=settings.max_llm_tokens_per_call,
+    )
+
+
+def _make_gemini(settings: Settings) -> OpenAICompatibleLLM:
+    return OpenAICompatibleLLM(
+        api_key=settings.gemini_api_key,
+        model=settings.gemini_model,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        provider_label="gemini",
+        max_tokens_per_call=settings.max_llm_tokens_per_call,
+    )
+
+
 def build_llm(settings: Settings) -> LLMClient:
     """Instantiate the configured free or paid LLM backend."""
     provider = settings.llm_provider.strip().lower()
+    if provider == "auto":
+        if settings.groq_api_key:
+            provider = "groq"
+        elif settings.gemini_api_key:
+            provider = "gemini"
+        elif settings.openai_api_key:
+            provider = "openai"
+        else:
+            provider = "rule"
     cap = settings.max_llm_tokens_per_call
     if provider == "echo":
         return EchoLLM()
@@ -695,23 +818,17 @@ def build_llm(settings: Settings) -> LLMClient:
     if provider == "groq":
         if not settings.groq_api_key:
             raise ValueError("GROQ_API_KEY must be set when LLM_PROVIDER='groq'.")
-        return OpenAICompatibleLLM(
-            api_key=settings.groq_api_key,
-            model=settings.groq_model,
-            base_url="https://api.groq.com/openai/v1",
-            provider_label="groq",
-            max_tokens_per_call=cap,
-        )
+        client = _make_groq(settings)
+        if settings.gemini_api_key:
+            client._fallback_client = _make_gemini(settings)
+        return client
     if provider == "gemini":
         if not settings.gemini_api_key:
             raise ValueError("GEMINI_API_KEY must be set when LLM_PROVIDER='gemini'.")
-        return OpenAICompatibleLLM(
-            api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            provider_label="gemini",
-            max_tokens_per_call=cap,
-        )
+        client = _make_gemini(settings)
+        if settings.groq_api_key:
+            client._fallback_client = _make_groq(settings)
+        return client
     if provider == "openai":
         if not settings.openai_api_key:
             raise ValueError("OPENAI_API_KEY must be set when LLM_PROVIDER='openai'.")

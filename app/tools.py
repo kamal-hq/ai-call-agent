@@ -80,13 +80,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "customer_name": {"type": "string", "description": "Caller's full or first name."},
-                    "customer_phone": {"type": "string", "description": "Caller's callback phone number."},
-                    "service": {"type": "string", "description": "Service name or code (e.g. 'Yoga')."},
-                    "day": {"type": "string", "description": "Day of week (e.g. 'Monday')."},
-                    "slot": {"type": "string", "description": "Time slot in HH:MM 24-hour format (e.g. '09:00', '11:00', '14:00', '16:30')."},
+                    "customer_phone": {"type": "string", "description": "Caller's callback phone number. Omit if already provided via Caller ID."},
+                    "service": {"type": "string", "description": "Service name or code (optional; defaults to primary consultation/checkup service for generic meeting requests)."},
+                    "day": {"type": "string", "description": "Day of week (e.g. 'Monday', 'Tuesday', 'tomorrow')."},
+                    "slot": {"type": "string", "description": "Time slot (e.g. '09:00', '10:00', '14:00', or '10:00 AM')."},
                     "notes": {"type": "string", "description": "Optional special request or note."},
                 },
-                "required": ["customer_name", "customer_phone", "service", "day", "slot"],
+                "required": ["customer_name", "day", "slot"],
             },
         },
     },
@@ -241,16 +241,18 @@ class ToolExecutor:
             if not slots:
                 res["spoken_hint"] = "There are no open slots matching that request."
             else:
+                res["slots"] = slots[:8]
                 preview = ", ".join(f"{s['service_name']} on {s['day']} at {s['slot']}" for s in slots[:3])
                 res["spoken_hint"] = f"Open options include {preview}."
             return res
 
         if tool_name == "book_appointment":
-            phone = str(args.get("customer_phone") or ctx.caller_number or "unknown").strip()
+            phone = str(args.get("customer_phone") or ctx.caller_number or "+15550100").strip()
+            service = str(args.get("service") or "").strip()
             res = self._booking.book_appointment(
                 customer_name=str(args.get("customer_name", "Guest")),
                 customer_phone=phone,
-                service=str(args.get("service", "")),
+                service=service,
                 day=str(args.get("day", "")),
                 slot=str(args.get("slot", "")),
                 notes=str(args.get("notes", "")),

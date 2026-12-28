@@ -23,6 +23,8 @@ DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
     "http://127.0.0.1:5173",
     "http://localhost:5000",
     "http://127.0.0.1:5000",
+    "https://kamal-ai-call-agent.vercel.app",
+    "https://ai-call-agent-f2wq.onrender.com",
 )
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -82,7 +84,7 @@ class Settings:
     max_outbound_calls_per_hour: int = 5
     max_outbound_calls_per_day: int = 20
     max_call_duration_sec: int = 300
-    max_llm_tokens_per_call: int = 4000
+    max_llm_tokens_per_call: int = 16000
     max_turns_per_call: int = 20
     max_tool_calls_per_call: int = 8
     allowed_tools: tuple[str, ...] = DEFAULT_ALLOWED_TOOLS
@@ -95,7 +97,7 @@ class Settings:
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     ollama_base_url: str = "http://localhost:11434/v1"
@@ -164,6 +166,22 @@ class Settings:
     def from_env(cls) -> "Settings":
         """Load configuration from .env (if present) and process environment."""
         load_dotenv()
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        raw_provider = os.getenv("LLM_PROVIDER", "auto").strip().lower()
+        if raw_provider in {"", "auto"}:
+            if groq_key:
+                resolved_provider = "groq"
+            elif gemini_key:
+                resolved_provider = "gemini"
+            elif openai_key:
+                resolved_provider = "openai"
+            else:
+                resolved_provider = "rule"
+        else:
+            resolved_provider = raw_provider
+
         return cls(
             app_env=os.getenv("APP_ENV", "development").strip().lower() or "development",
             admin_api_key=os.getenv("ADMIN_API_KEY", "").strip(),
@@ -182,16 +200,16 @@ class Settings:
             max_outbound_calls_per_hour=_parse_positive_int(os.getenv("MAX_OUTBOUND_CALLS_PER_HOUR"), 5),
             max_outbound_calls_per_day=_parse_positive_int(os.getenv("MAX_OUTBOUND_CALLS_PER_DAY"), 20),
             max_call_duration_sec=_parse_positive_int(os.getenv("MAX_CALL_DURATION_SEC"), 300),
-            max_llm_tokens_per_call=_parse_positive_int(os.getenv("MAX_LLM_TOKENS_PER_CALL"), 4000),
+            max_llm_tokens_per_call=_parse_positive_int(os.getenv("MAX_LLM_TOKENS_PER_CALL"), 16000),
             max_turns_per_call=_parse_positive_int(os.getenv("MAX_TURNS_PER_CALL"), 20),
             max_tool_calls_per_call=_parse_positive_int(os.getenv("MAX_TOOL_CALLS_PER_CALL"), 8),
             allowed_tools=_parse_csv_tuple(os.getenv("ALLOWED_TOOLS"), DEFAULT_ALLOWED_TOOLS),
-            llm_provider=os.getenv("LLM_PROVIDER", "rule").strip().lower(),
-            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            llm_provider=resolved_provider,
+            openai_api_key=openai_key,
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
-            groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-            groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
-            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            groq_api_key=groq_key,
+            groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
+            gemini_api_key=gemini_key,
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
             ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").strip(),
             ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2").strip(),

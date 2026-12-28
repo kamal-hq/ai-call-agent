@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import threading
 import time
 from typing import Any
@@ -67,16 +68,32 @@ class ReceptionistAgent:
                 self._budgets[call_sid] = state
             return state
 
-    def build_system_prompt(self) -> str:
+    def build_system_prompt(self, caller_number: str = "") -> str:
         profile = self.db.get_profile()
         base_prompt = profile.get("system_prompt") or self.store.system_prompt
         business = profile.get("business_name") or self._settings.business_name
         agent_name = profile.get("agent_name") or self._settings.agent_name
         hours = profile.get("business_hours") or self._settings.business_hours
         allowed = ", ".join(self._settings.allowed_tools)
+        today_label = datetime.now().strftime("%A, %Y-%m-%d")
+        services = self.db.list_local_services() if hasattr(self.db, "list_local_services") else []
+        service_list = ", ".join(
+            f"{s['name']} (${float(s.get('price', 0)):g})" for s in services
+        ) or "standard appointments"
+        slots = self.db.get_schedule_slots() if hasattr(self.db, "get_schedule_slots") else []
+        slot_list = ", ".join(slots) or "09:00, 11:00, 14:00, 16:30"
+        caller_line = f"Caller ID on the line: {caller_number}.\n" if caller_number else ""
         return (
             f"{base_prompt}\n"
+            f"Today is {today_label}.\n"
             f"Business Name: {business}. Your Name: {agent_name}. Business Hours: {hours}.\n"
+            f"Active services: {service_list}.\n"
+            f"Daily time slots (24h HH:MM): {slot_list}.\n"
+            f"{caller_line}"
+            "Decisive booking rules: Never keep repeating available days once the caller wants to book. "
+            "If they ask for a generic meeting, appointment, or slot without naming a service, default to the primary consultation/checkup service. "
+            "Ask only for missing details (usually just name and day/time — Caller ID phone can be reused). "
+            "Call book_appointment immediately once you have customer_name, day, and slot, then read back the confirmation code.\n"
             f"Permitted tools: {allowed}.\n"
             f"{_SECURITY_BOUNDARY}"
         )
@@ -155,7 +172,10 @@ class ReceptionistAgent:
 
         budget.turns += 1
         self.store.append(call_sid, "user", clean_input)
-        history = self.store.history(call_sid, system_prompt_override=self.build_system_prompt())
+        history = self.store.history(
+            call_sid,
+            system_prompt_override=self.build_system_prompt(caller_number=caller_number),
+        )
         ctx = CallSessionContext(
             call_sid=call_sid,
             channel=channel,

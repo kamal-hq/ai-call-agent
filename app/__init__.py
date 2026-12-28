@@ -42,7 +42,11 @@ def create_app(
 
     if settings is None and llm is None:
         persisted_provider = (db.get_profile().get("active_llm_provider") or "").strip().lower()
-        if persisted_provider and persisted_provider != resolved_settings.llm_provider:
+        prefer_env_cloud = (
+            persisted_provider == "rule"
+            and resolved_settings.llm_provider in {"groq", "gemini", "openai"}
+        )
+        if persisted_provider and not prefer_env_cloud and persisted_provider != resolved_settings.llm_provider:
             try:
                 candidate_settings = replace(resolved_settings, llm_provider=persisted_provider)
                 resolved_llm = build_llm(candidate_settings)
